@@ -1,0 +1,16 @@
+[package]
+name = "browser_gpu"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+browser_core = { version = "0.1.0", path = "../browser_core" }
+bytemuck = "1.25.0"
+fontdue = "0.9.3"
+html_parser = { version = "0.1.0", path = "../html_parser" }
+browser_js = { version = "0.1.0", path = "../browser_js" }
+pollster = "0.4.0"
+wgpu = "29.0.3"
+winit = "0.30.13"
+crossbeam-channel = "0.5.14"
+tokio = { version = "1.52.3", features = ["rt"] }

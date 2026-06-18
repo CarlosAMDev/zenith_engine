@@ -1,0 +1,84 @@
+<html>
+    <head>
+        <style>
+            body {
+                background-color: #2e3440; /* Nord Slate */
+                width: 800px;
+            }
+            .title {
+                background-color: #5e81ac; /* Nord Blue */
+                height: 100px;
+                color: #ffffff;
+            }
+            .content {
+                background-color: #d8dee9; /* Nord Light Gray */
+                height: 150px;
+                color: #2e3440;
+            }
+            #api-data {
+                background-color: #bf616a; /* Nord Red */
+                height: 120px;
+                color: #ffffff;
+            }
+            #footer {
+                background-color: #a3be8c; /* Nord Green */
+                height: 80px;
+                color: #2e3440;
+            }
+        </style>
+    </head>
+    <body>
+        <div class="title">
+            <p>Zenith Local HTML Test Page</p>
+        </div>
+        <div id="main-content" class="content">
+            <p>This is static text parsed from HTML.</p>
+        </div>
+        <div id="api-data">
+            <p>Loading data from external API asynchronously...</p>
+        </div>
+        <div id="footer">
+            <p>Click anywhere to interact.</p>
+        </div>
+
+        <script>
+            console.log("[Local HTML] Iniciando ejecución del script local...");
+
+            // Modificar el texto estático inicial
+            let mainBox = document.getElementById("main-content");
+            if (mainBox) {
+                console.log("[Local HTML] Modificando main-content...");
+                mainBox.textContent = "DOM successfully mutated via inline script!";
+            }
+
+            // Realizar una petición fetch asíncrona a la red
+            console.log("[Local HTML] Ejecutando fetch() asíncrono...");
+            fetch("https://httpbin.org/robots.txt")
+                .then(data => {
+                    console.log("[Local HTML] Fetch completado con éxito!");
+                    let apiBox = document.getElementById("api-data");
+                    if (apiBox) {
+                        apiBox.textContent = "Fetched Data: " + data.substring(0, 100);
+                        apiBox.style.backgroundColor = "#8fbcbb"; // Cambia a azul claro Nord
+                    }
+                })
+                .catch(err => {
+                    console.log("[Local HTML ERROR] Error en fetch: " + err);
+                    let apiBox = document.getElementById("api-data");
+                    if (apiBox) {
+                        apiBox.textContent = "Fetch failed: " + err;
+                    }
+                });
+
+            // Registrar un callback onclick para interactividad
+            function onclick(x, y) {
+                console.log("[Local HTML] Click recibido en (" + x + ", " + y + ")");
+                let footer = document.getElementById("footer");
+                if (footer) {
+                    footer.textContent = "Interacted! Last click: (" + Math.round(x) + ", " + Math.round(y) + ")";
+                    footer.style.backgroundColor = "#ebcb8b"; // Cambia a amarillo Nord
+                }
+            }
+        </script>
+    </body>
+</html>
