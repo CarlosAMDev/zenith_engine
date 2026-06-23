@@ -187,6 +187,7 @@ dependencies = [
 name = "browser_core"
 version = "0.1.0"
 dependencies = [
+ "fontdue",
  "html_parser",
  "hyper",
  "reqwest",
@@ -215,6 +216,7 @@ dependencies = [
 name = "browser_js"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-channel",
  "html_parser",
  "rquickjs",
 ]

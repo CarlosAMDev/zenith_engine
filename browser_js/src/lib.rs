@@ -17,12 +17,48 @@ pub struct JsEvaluationResult {
     pub error: Option<String>,
 }
 
+/// Mensajes de petición enviados al hilo de ejecución de JavaScript.
+pub enum JsRequest {
+    ScriptTask(String),
+    ResolveFetch {
+        id: usize,
+        success: bool,
+        data: String,
+    },
+    ExecutePendingJobs,
+}
+
+/// Mensajes de respuesta recibidos del hilo de ejecución de JavaScript.
+pub enum JsResponse {
+    EvaluationResult(Result<JsEvaluationResult, String>),
+    FetchResolved,
+    PendingJobsExecuted,
+}
+
+/// Wrapper para poder enviar el DOMTree no-Send al hilo de JS de forma segura.
+/// Garantizamos que no hay acceso concurrente ya que el hilo lógico se bloquea
+/// esperando los resultados de evaluación antes de leer o modificar el DOM.
+#[derive(Clone)]
+struct SendDomTree(html_parser::DOMTree);
+unsafe impl Send for SendDomTree {}
+unsafe impl Sync for SendDomTree {}
+
 /// Motor de JavaScript seguro basado en QuickJS.
 pub struct JsEngine {
-    _runtime: Runtime,
-    context: Context,
+    req_tx: crossbeam_channel::Sender<JsRequest>,
+    res_rx: crossbeam_channel::Receiver<JsResponse>,
     logs: Arc<Mutex<Vec<String>>>,
     pub dom_tree: html_parser::DOMTree,
+}
+
+fn format_panic(err: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = err.downcast_ref::<&str>() {
+        s.to_string()
+    } else if let Some(s) = err.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "Unknown panic".to_string()
+    }
 }
 
 impl JsEngine {
@@ -36,167 +72,276 @@ impl JsEngine {
     where
         F: Fn(usize, String) + Send + Sync + 'static,
     {
-        let runtime = Runtime::new().map_err(|e| e.to_string())?;
-        
-        // Configuración de límites de seguridad:
-        // Límite de memoria: 16 MB para evitar ataques de denegación de servicio por memoria (DoS).
-        runtime.set_memory_limit(16 * 1024 * 1024);
-        // Límite de tamaño de pila: 512 KB para evitar desbordamientos de pila.
-        runtime.set_max_stack_size(512 * 1024);
-
-        let context = Context::full(&runtime).map_err(|e| e.to_string())?;
+        let (req_tx, req_rx) = crossbeam_channel::unbounded::<JsRequest>();
+        let (res_tx, res_rx) = crossbeam_channel::unbounded::<JsResponse>();
         let logs = Arc::new(Mutex::new(Vec::new()));
 
+        let logs_clone = Arc::clone(&logs);
+        let send_dom = SendDomTree(dom_tree.clone());
         let on_fetch_arc = Arc::new(on_fetch);
 
-        // Registrar console.log en el contexto global y funciones nativas de Rust
-        let logs_clone = Arc::clone(&logs);
-        let dom_tree_clone = dom_tree.clone();
-        context.with(|ctx| {
-            let globals = ctx.globals();
-            let console = Object::new(ctx.clone()).unwrap();
+        let (init_tx, init_rx) = crossbeam_channel::unbounded::<Result<(), String>>();
 
-            // Binding para console.log (redirige a la terminal de Rust vía stdout)
-            let log_fn_logs = Arc::clone(&logs_clone);
-            let log_fn = Function::new(ctx.clone(), move |args: Rest<Coerced<String>>| {
-                let msg = args
-                    .0
-                    .into_iter()
-                    .map(|coerced| coerced.0)
-                    .collect::<Vec<String>>()
-                    .join(" ");
+        std::thread::spawn(move || {
+            let init_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let runtime = Runtime::new().map_err(|e| e.to_string())?;
                 
-                // Redirige de forma segura al output estándar (stdout) de la terminal de Rust
-                println!("{}", msg);
+                // Configuración de límites de seguridad:
+                runtime.set_memory_limit(16 * 1024 * 1024);
+                runtime.set_max_stack_size(512 * 1024);
 
-                if let Ok(mut l) = log_fn_logs.lock() {
-                    l.push(msg);
-                }
-            })
-            .unwrap();
+                let context = Context::full(&runtime).map_err(|e| e.to_string())?;
 
-            // Binding para console.info (redirige a la terminal de Rust vía stdout)
-            let info_fn_logs = Arc::clone(&logs_clone);
-            let info_fn = Function::new(ctx.clone(), move |args: Rest<Coerced<String>>| {
-                let msg = args
-                    .0
-                    .into_iter()
-                    .map(|coerced| coerced.0)
-                    .collect::<Vec<String>>()
-                    .join(" ");
+                let logs_inner = Arc::clone(&logs_clone);
+                let send_dom_inner = send_dom.clone();
+                let on_fetch_inner = Arc::clone(&on_fetch_arc);
 
-                // Redirige al output estándar (stdout) de la terminal de Rust
-                println!("{}", msg);
+                context.with(|ctx| {
+                    let globals = ctx.globals();
+                    let console = Object::new(ctx.clone()).unwrap();
 
-                if let Ok(mut l) = info_fn_logs.lock() {
-                    l.push(msg);
-                }
-            })
-            .unwrap();
+                    // Binding para console.log
+                    let log_fn_logs = Arc::clone(&logs_inner);
+                    let log_fn = Function::new(ctx.clone(), move |args: Rest<Coerced<String>>| {
+                        let msg = args
+                            .0
+                            .into_iter()
+                            .map(|coerced| coerced.0)
+                            .collect::<Vec<String>>()
+                            .join(" ");
+                        println!("{}", msg);
+                        if let Ok(mut l) = log_fn_logs.lock() {
+                            l.push(msg);
+                        }
+                    })
+                    .unwrap();
 
-            // Binding para console.warn (redirige a la terminal de Rust vía stderr)
-            let warn_fn_logs = Arc::clone(&logs_clone);
-            let warn_fn = Function::new(ctx.clone(), move |args: Rest<Coerced<String>>| {
-                let msg = format!(
-                    "[WARN] {}",
-                    args.0
-                        .into_iter()
-                        .map(|coerced| coerced.0)
-                        .collect::<Vec<String>>()
-                        .join(" ")
-                );
+                    // Binding para console.info
+                    let info_fn_logs = Arc::clone(&logs_inner);
+                    let info_fn = Function::new(ctx.clone(), move |args: Rest<Coerced<String>>| {
+                        let msg = args
+                            .0
+                            .into_iter()
+                            .map(|coerced| coerced.0)
+                            .collect::<Vec<String>>()
+                            .join(" ");
+                        println!("{}", msg);
+                        if let Ok(mut l) = info_fn_logs.lock() {
+                            l.push(msg);
+                        }
+                    })
+                    .unwrap();
 
-                // Redirige al output de error estándar (stderr)
-                eprintln!("{}", msg);
+                    // Binding para console.warn
+                    let warn_fn_logs = Arc::clone(&logs_inner);
+                    let warn_fn = Function::new(ctx.clone(), move |args: Rest<Coerced<String>>| {
+                        let msg = format!(
+                            "[WARN] {}",
+                            args.0
+                                .into_iter()
+                                .map(|coerced| coerced.0)
+                                .collect::<Vec<String>>()
+                                .join(" ")
+                        );
+                        eprintln!("{}", msg);
+                        if let Ok(mut l) = warn_fn_logs.lock() {
+                            l.push(msg);
+                        }
+                    })
+                    .unwrap();
 
-                if let Ok(mut l) = warn_fn_logs.lock() {
-                    l.push(msg);
-                }
-            })
-            .unwrap();
+                    // Binding para console.error
+                    let error_fn_logs = Arc::clone(&logs_inner);
+                    let error_fn = Function::new(ctx.clone(), move |args: Rest<Coerced<String>>| {
+                        let msg = format!(
+                            "[ERROR] {}",
+                            args.0
+                                .into_iter()
+                                .map(|coerced| coerced.0)
+                                .collect::<Vec<String>>()
+                                .join(" ")
+                        );
+                        eprintln!("{}", msg);
+                        if let Ok(mut l) = error_fn_logs.lock() {
+                            l.push(msg);
+                        }
+                    })
+                    .unwrap();
 
-            // Binding para console.error (redirige a la terminal de Rust vía stderr)
-            let error_fn_logs = Arc::clone(&logs_clone);
-            let error_fn = Function::new(ctx.clone(), move |args: Rest<Coerced<String>>| {
-                let msg = format!(
-                    "[ERROR] {}",
-                    args.0
-                        .into_iter()
-                        .map(|coerced| coerced.0)
-                        .collect::<Vec<String>>()
-                        .join(" ")
-                );
+                    console.set("log", log_fn).unwrap();
+                    console.set("info", info_fn).unwrap();
+                    console.set("warn", warn_fn).unwrap();
+                    console.set("error", error_fn).unwrap();
+                    globals.set("console", console).unwrap();
 
-                // Redirige al output de error estándar (stderr)
-                eprintln!("{}", msg);
+                    globals
+                        .set(
+                            "add_rust",
+                            Function::new(ctx.clone(), |a: f64, b: f64| a + b),
+                        )
+                        .unwrap();
 
-                if let Ok(mut l) = error_fn_logs.lock() {
-                    l.push(msg);
-                }
-            })
-            .unwrap();
+                    globals
+                        .set(
+                            "greet_rust",
+                            Function::new(ctx.clone(), |name: String| {
+                                format!("Hello, {}! (from Rust)", name)
+                            }),
+                        )
+                        .unwrap();
 
-            console.set("log", log_fn).unwrap();
-            console.set("info", info_fn).unwrap();
-            console.set("warn", warn_fn).unwrap();
-            console.set("error", error_fn).unwrap();
-            globals.set("console", console).unwrap();
+                    globals
+                        .set(
+                            "panic_rust",
+                            Function::new(ctx.clone(), || -> () {
+                                panic!("Intentional Rust panic inside JS context!");
+                            }),
+                        )
+                        .unwrap();
 
-            // Exponer funciones nativas de Rust en el entorno de JavaScript
-            globals
-                .set(
-                    "add_rust",
-                    Function::new(ctx.clone(), |a: f64, b: f64| a + b),
-                )
-                .unwrap();
+                    // Exponer objeto global `document` con `getElementById`
+                    let document = Object::new(ctx.clone()).unwrap();
+                    let get_element_by_id = create_get_element_by_id(ctx.clone(), send_dom_inner.0.clone()).unwrap();
+                    document.set("getElementById", get_element_by_id).unwrap();
+                    globals.set("document", document).unwrap();
 
-            globals
-                .set(
-                    "greet_rust",
-                    Function::new(ctx.clone(), |name: String| {
-                        format!("Hello, {}! (from Rust)", name)
-                    }),
-                )
-                .unwrap();
-
-            // Exponer objeto global `document` con `getElementById`
-            let document = Object::new(ctx.clone()).unwrap();
-            let get_element_by_id = create_get_element_by_id(ctx.clone(), dom_tree_clone.clone()).unwrap();
-            document.set("getElementById", get_element_by_id).unwrap();
-            globals.set("document", document).unwrap();
-
-            // Exponer la función privada _rust_fetch
-            let on_fetch_clone = Arc::clone(&on_fetch_arc);
-            globals
-                .set(
-                    "_rust_fetch",
-                    Function::new(ctx.clone(), move |id: usize, url: String| {
-                        on_fetch_clone(id, url);
-                    }),
-                )
-                .unwrap();
-        });
-
-        // Registrar e inicializar la API fetch global
-        let init_fetch_js = r#"
-            globalThis.__pending_fetches = new Map();
-            globalThis.__fetch_id_counter = 0;
-
-            globalThis.fetch = function(url) {
-                return new Promise((resolve, reject) => {
-                    let id = globalThis.__fetch_id_counter++;
-                    globalThis.__pending_fetches.set(id, { resolve, reject });
-                    _rust_fetch(id, url);
+                    // Exponer la función privada _rust_fetch
+                    let on_fetch_clone = Arc::clone(&on_fetch_inner);
+                    globals
+                        .set(
+                            "_rust_fetch",
+                            Function::new(ctx.clone(), move |id: usize, url: String| {
+                                on_fetch_clone(id, url);
+                            }),
+                        )
+                        .unwrap();
                 });
+
+                // Registrar e inicializar la API fetch global
+                let init_fetch_js = r#"
+                    globalThis.__pending_fetches = new Map();
+                    globalThis.__fetch_id_counter = 0;
+
+                    globalThis.fetch = function(url) {
+                        return new Promise((resolve, reject) => {
+                            let id = globalThis.__fetch_id_counter++;
+                            globalThis.__pending_fetches.set(id, { resolve, reject });
+                            _rust_fetch(id, url);
+                        });
+                    };
+                "#;
+                context.with(|ctx| {
+                    let _ = ctx.eval::<rquickjs::Value, _>(init_fetch_js);
+                });
+
+                Ok((runtime, context))
+            }));
+
+            let (runtime, context) = match init_res {
+                Ok(Ok(engine_tuple)) => {
+                    init_tx.send(Ok(())).ok();
+                    engine_tuple
+                }
+                Ok(Err(e)) => {
+                    init_tx.send(Err(e)).ok();
+                    return;
+                }
+                Err(panic_payload) => {
+                    let panic_msg = format_panic(panic_payload);
+                    init_tx.send(Err(format!("JS initialization panicked: {}", panic_msg))).ok();
+                    return;
+                }
             };
-        "#;
-        context.with(|ctx| {
-            let _ = ctx.eval::<rquickjs::Value, _>(init_fetch_js);
+
+            while let Ok(req) = req_rx.recv() {
+                let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    match req {
+                        JsRequest::ScriptTask(script) => {
+                            if let Ok(mut l) = logs_clone.lock() {
+                                l.clear();
+                            }
+
+                            let eval_result = context.with(|ctx| {
+                                ctx.eval::<rquickjs::Value, _>(script.as_str())
+                                    .map(|val| {
+                                        if val.is_null() {
+                                            "null".to_string()
+                                        } else if val.is_undefined() {
+                                            "undefined".to_string()
+                                        } else {
+                                            val.get::<Coerced<String>>()
+                                                .map(|coerced| coerced.0)
+                                                .unwrap_or_else(|_| "Representation Error".to_string())
+                                        }
+                                    })
+                            });
+
+                            let logs_res = if let Ok(l) = logs_clone.lock() {
+                                l.clone()
+                            } else {
+                                Vec::new()
+                            };
+
+                            let res = match eval_result {
+                                Ok(res_str) => JsEvaluationResult {
+                                    result: res_str,
+                                    logs: logs_res,
+                                    error: None,
+                                },
+                                Err(e) => JsEvaluationResult {
+                                    result: String::new(),
+                                    logs: logs_res,
+                                    error: Some(e.to_string()),
+                                },
+                            };
+                            JsResponse::EvaluationResult(Ok(res))
+                        }
+                        JsRequest::ResolveFetch { id, success, data } => {
+                            context.with(|ctx| {
+                                let resolve_helper = r#"
+                                    (id, success, data) => {
+                                        let pending = globalThis.__pending_fetches.get(id);
+                                        if (pending) {
+                                            globalThis.__pending_fetches.delete(id);
+                                            if (success) {
+                                                pending.resolve(data);
+                                            } else {
+                                                pending.reject(data);
+                                            }
+                                        }
+                                    }
+                                "#;
+                                if let Ok(helper_val) = ctx.eval::<rquickjs::Function, _>(resolve_helper) {
+                                    let _ = helper_val.call::<_, ()>((id, success, data));
+                                }
+                            });
+                            while let Ok(true) = runtime.execute_pending_job() {}
+                            JsResponse::FetchResolved
+                        }
+                        JsRequest::ExecutePendingJobs => {
+                            while let Ok(true) = runtime.execute_pending_job() {}
+                            JsResponse::PendingJobsExecuted
+                        }
+                    }
+                }));
+
+                let response_msg = match response {
+                    Ok(resp) => resp,
+                    Err(panic_payload) => {
+                        let panic_msg = format_panic(panic_payload);
+                        JsResponse::EvaluationResult(Err(panic_msg))
+                    }
+                };
+
+                res_tx.send(response_msg).ok();
+            }
         });
+
+        init_rx.recv().map_err(|e| e.to_string())??;
 
         Ok(Self {
-            _runtime: runtime,
-            context,
+            req_tx,
+            res_rx,
             logs,
             dom_tree,
         })
@@ -204,71 +349,50 @@ impl JsEngine {
 
     /// Evalúa un script de JS en el contexto y retorna el resultado detallado.
     pub fn evaluate(&self, script: &str) -> JsEvaluationResult {
-        // Limpiar logs anteriores antes de la evaluación
-        if let Ok(mut l) = self.logs.lock() {
-            l.clear();
+        if let Err(e) = self.req_tx.send(JsRequest::ScriptTask(script.to_string())) {
+            return JsEvaluationResult {
+                result: String::new(),
+                logs: Vec::new(),
+                error: Some(format!("Failed to send ScriptTask to JS thread: {}", e)),
+            };
         }
 
-        let eval_result = self.context.with(|ctx| {
-            ctx.eval::<rquickjs::Value, _>(script)
-                .map(|val| {
-                    if val.is_null() {
-                        "null".to_string()
-                    } else if val.is_undefined() {
-                        "undefined".to_string()
-                    } else {
-                        // Coercionar el resultado final de la evaluación a String
-                        val.get::<Coerced<String>>()
-                            .map(|coerced| coerced.0)
-                            .unwrap_or_else(|_| "Representation Error".to_string())
-                    }
-                })
-        });
-
-        let logs = self.get_logs();
-
-        match eval_result {
-            Ok(result) => JsEvaluationResult {
-                result,
-                logs,
-                error: None,
+        match self.res_rx.recv() {
+            Ok(JsResponse::EvaluationResult(res)) => {
+                match res {
+                    Ok(eval_result) => eval_result,
+                    Err(panic_msg) => JsEvaluationResult {
+                        result: String::new(),
+                        logs: Vec::new(),
+                        error: Some(format!("JS thread panicked: {}", panic_msg)),
+                    },
+                }
+            }
+            Ok(_) => JsEvaluationResult {
+                result: String::new(),
+                logs: Vec::new(),
+                error: Some("Received unexpected response from JS thread".to_string()),
             },
             Err(e) => JsEvaluationResult {
                 result: String::new(),
-                logs,
-                error: Some(e.to_string()),
+                logs: Vec::new(),
+                error: Some(format!("Failed to receive response from JS thread: {}", e)),
             },
         }
     }
 
     /// Resuelve una promesa de fetch pendiente en el contexto de JS.
     pub fn resolve_fetch(&self, id: usize, success: bool, data: &str) {
-        self.context.with(|ctx| {
-            let resolve_helper = r#"
-                (id, success, data) => {
-                    let pending = globalThis.__pending_fetches.get(id);
-                    if (pending) {
-                        globalThis.__pending_fetches.delete(id);
-                        if (success) {
-                            pending.resolve(data);
-                        } else {
-                            pending.reject(data);
-                        }
-                    }
-                }
-            "#;
-            if let Ok(helper_val) = ctx.eval::<rquickjs::Function, _>(resolve_helper) {
-                let _ = helper_val.call::<_, ()>((id, success, data));
-            }
-        });
-        
-        // Ejecutar microtareas pendientes (como los callbacks de promesas .then/.catch)
-        while let Ok(true) = self._runtime.execute_pending_job() {}
+        if self.req_tx.send(JsRequest::ResolveFetch { id, success, data: data.to_string() }).is_ok() {
+            let _ = self.res_rx.recv();
+        }
     }
 
     /// Ejecuta de forma explícita las tareas pendientes en la cola de trabajos de QuickJS.
     pub fn execute_pending_jobs(&self) {
-        while let Ok(true) = self._runtime.execute_pending_job() {}
+        if self.req_tx.send(JsRequest::ExecutePendingJobs).is_ok() {
+            let _ = self.res_rx.recv();
+        }
     }
 
     /// Obtiene una copia de los logs capturados.
@@ -661,5 +785,15 @@ mod tests {
 
         let logs = engine.get_logs();
         assert!(logs.iter().any(|log| log.contains("Promise resolved with: Mock API Response")), "Logs: {:?}", logs);
+    }
+
+    #[test]
+    fn test_js_panic_capturing() {
+        let dummy_tree = html_parser::DOMTree::parse("");
+        let engine = JsEngine::new(dummy_tree).unwrap();
+        let result = engine.evaluate("panic_rust();");
+        assert!(result.error.is_some());
+        let err_msg = result.error.unwrap();
+        assert!(err_msg.contains("Intentional Rust panic inside JS context"), "Error: {}", err_msg);
     }
 }

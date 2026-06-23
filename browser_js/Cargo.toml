@@ -6,3 +6,4 @@ edition = "2024"
 [dependencies]
 rquickjs = { version = "0.12.0", features = ["macro"] }
 html_parser = { path = "../html_parser" }
+crossbeam-channel = "0.5.14"

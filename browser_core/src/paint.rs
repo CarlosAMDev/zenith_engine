@@ -60,19 +60,22 @@ impl DisplayList {
 
         // 2. Si es un Nodo de Texto, se crea el comando para dibujar el texto con el color calculado
         if let NodeData::Text { text } = &dom_borrow.data {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                // Si no se especifica un color, se asume negro por defecto (#000000)
-                let text_color = styled_borrow.specified_values.get("color")
-                    .cloned()
-                    .unwrap_or_else(|| "#000000".to_string());
+            if node_borrow.children.is_empty() {
+                let display_text = node_borrow.text_override.as_ref().unwrap_or(text);
+                let trimmed = display_text.trim();
+                if !trimmed.is_empty() {
+                    // Si no se especifica un color, se asume negro por defecto (#000000)
+                    let text_color = styled_borrow.specified_values.get("color")
+                        .cloned()
+                        .unwrap_or_else(|| "#000000".to_string());
 
-                commands.push(DisplayCommand::DrawText {
-                    x: node_borrow.dimensions.x,
-                    y: node_borrow.dimensions.y,
-                    text: trimmed.to_string(),
-                    color: text_color,
-                });
+                    commands.push(DisplayCommand::DrawText {
+                        x: node_borrow.dimensions.x,
+                        y: node_borrow.dimensions.y,
+                        text: trimmed.to_string(),
+                        color: text_color,
+                    });
+                }
             }
         }
 

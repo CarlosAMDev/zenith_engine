@@ -1222,12 +1222,17 @@ pub fn run_browser(
 pub enum MainThreadMsg {
     DisplayListUpdated(DisplayList),
     ConsoleLog(String),
+    ScriptResult {
+        script: String,
+        result: Result<browser_js::JsEvaluationResult, String>,
+    },
 }
 
 #[derive(Clone, Debug)]
 pub enum LogicThreadMsg {
     MouseClick { x: f32, y: f32 },
     FetchCompleted { id: usize, success: bool, data: String },
+    ScriptTask(String),
 }
 
 struct AppAsync {
@@ -1271,6 +1276,24 @@ impl ApplicationHandler<()> for AppAsync {
                 }
                 MainThreadMsg::ConsoleLog(log) => {
                     println!("[JS Console] {}", log);
+                }
+                MainThreadMsg::ScriptResult { script, result } => {
+                    match result {
+                        Ok(res) => {
+                            println!("[Main Thread] Script completado con éxito!");
+                            println!("  Script: {}", script);
+                            println!("  Resultado: {}", res.result);
+                            println!("  Logs: {:?}", res.logs);
+                            if let Some(err) = res.error {
+                                println!("  Error: {}", err);
+                            }
+                        }
+                        Err(panic_msg) => {
+                            eprintln!("[Main Thread ERROR] El hilo de JS PANICKEÓ al evaluar el script!");
+                            eprintln!("  Script: {}", script);
+                            eprintln!("  Mensaje de Pánico: {}", panic_msg);
+                        }
+                    }
                 }
             }
         }
@@ -1374,12 +1397,22 @@ pub fn run_browser_async(
     url_opt: Option<String>,
     default_rules: Vec<browser_core::Rule>,
 ) {
+    let (to_js_tx, to_js_rx) = crossbeam_channel::unbounded::<LogicThreadMsg>();
+    run_browser_async_with_channels(url_opt, default_rules, to_js_tx, to_js_rx);
+}
+
+/// Inicia la ventana nativa y la lógica del navegador recibiendo canales preestablecidos.
+pub fn run_browser_async_with_channels(
+    url_opt: Option<String>,
+    default_rules: Vec<browser_core::Rule>,
+    to_js_tx: crossbeam_channel::Sender<LogicThreadMsg>,
+    to_js_rx: crossbeam_channel::Receiver<LogicThreadMsg>,
+) {
     let event_loop = EventLoop::<()>::with_user_event().build().unwrap();
     event_loop.set_control_flow(ControlFlow::Poll);
     let proxy = event_loop.create_proxy();
 
     let (to_main_tx, to_main_rx) = crossbeam_channel::unbounded::<MainThreadMsg>();
-    let (to_js_tx, to_js_rx) = crossbeam_channel::unbounded::<LogicThreadMsg>();
 
     let rules_clone = default_rules.clone();
     let proxy_clone = proxy.clone();
@@ -1487,6 +1520,25 @@ pub fn run_browser_async(
                 LogicThreadMsg::FetchCompleted { id, success, data } => {
                     println!("[Logic Thread] Procesando finalización de fetch ID: {}", id);
                     js_engine.resolve_fetch(id, success, &data);
+                }
+                LogicThreadMsg::ScriptTask(script) => {
+                    println!("[Logic Thread] Procesando ScriptTask: {}", script);
+                    let result = js_engine.evaluate(&script);
+                    let res_to_send = if let Some(ref err) = result.error {
+                        if err.starts_with("JS thread panicked:") {
+                            Err(err.clone())
+                        } else {
+                            Ok(result.clone())
+                        }
+                    } else {
+                        Ok(result.clone())
+                    };
+
+                    to_main_tx_clone.send(MainThreadMsg::ScriptResult {
+                        script,
+                        result: res_to_send,
+                    }).unwrap();
+                    proxy_clone.send_event(()).ok();
                 }
             }
 
