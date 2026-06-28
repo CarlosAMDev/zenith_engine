@@ -26,6 +26,11 @@ pub enum JsRequest {
         data: String,
     },
     ExecutePendingJobs,
+    TriggerClick {
+        target_node_ptr: usize,
+        x: f32,
+        y: f32,
+    },
 }
 
 /// Mensajes de respuesta recibidos del hilo de ejecución de JavaScript.
@@ -33,6 +38,7 @@ pub enum JsResponse {
     EvaluationResult(Result<JsEvaluationResult, String>),
     FetchResolved,
     PendingJobsExecuted,
+    ClickProcessed,
 }
 
 /// Wrapper para poder enviar el DOMTree no-Send al hilo de JS de forma segura.
@@ -322,6 +328,31 @@ impl JsEngine {
                             while let Ok(true) = runtime.execute_pending_job() {}
                             JsResponse::PendingJobsExecuted
                         }
+                        JsRequest::TriggerClick { target_node_ptr, x, y } => {
+                            context.with(|ctx| {
+                                if let Some(target_node) = find_node_by_ptr(&send_dom.0.root, target_node_ptr) {
+                                    let mut current = Some(target_node);
+                                    while let Some(node) = current {
+                                        let node_borrow = node.borrow();
+                                        if let Some(listeners) = node_borrow.event_listeners.0.get("click") {
+                                            for listener_any in listeners {
+                                                if let Some(persistent_cb) = listener_any.downcast_ref::<rquickjs::Persistent<rquickjs::Function<'_>>>() {
+                                                    if let Ok(cb) = persistent_cb.clone().restore(&ctx) {
+                                                        let event_obj = rquickjs::Object::new(ctx.clone()).unwrap();
+                                                        let _ = event_obj.set("x", x);
+                                                        let _ = event_obj.set("y", y);
+                                                        let _ = cb.call::<_, ()>((event_obj,));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        current = node_borrow.parent.as_ref().and_then(|w| w.upgrade());
+                                    }
+                                }
+                            });
+                            while let Ok(true) = runtime.execute_pending_job() {}
+                            JsResponse::ClickProcessed
+                        }
                     }
                 }));
 
@@ -385,6 +416,18 @@ impl JsEngine {
     pub fn resolve_fetch(&self, id: usize, success: bool, data: &str) {
         if self.req_tx.send(JsRequest::ResolveFetch { id, success, data: data.to_string() }).is_ok() {
             let _ = self.res_rx.recv();
+        }
+    }
+
+    /// Dispara un evento click en JS para el nodo indicado y realiza bubbling.
+    pub fn trigger_click(&self, target_node_ptr: usize, x: f32, y: f32) -> Result<(), String> {
+        if let Err(e) = self.req_tx.send(JsRequest::TriggerClick { target_node_ptr, x, y }) {
+            return Err(format!("Failed to send TriggerClick to JS thread: {}", e));
+        }
+        match self.res_rx.recv() {
+            Ok(JsResponse::ClickProcessed) => Ok(()),
+            Ok(_) => Err("Received unexpected response from JS thread".to_string()),
+            Err(e) => Err(format!("Failed to receive response from JS thread: {}", e)),
         }
     }
 
@@ -541,6 +584,19 @@ fn js_get_element_by_id<'js>(
             
             element_obj.set("style", style_obj)?;
             
+            // --- 3. Método addEventListener ---
+            let node_for_event = Rc::clone(&found_node);
+            let add_event_listener = Function::new(ctx.clone(), move |ctx_cb: rquickjs::Ctx<'js>, event_type: String, callback: rquickjs::Function<'js>| -> Result<(), rquickjs::Error> {
+                let mut n = node_for_event.borrow_mut();
+                let persistent_callback = rquickjs::Persistent::save(&ctx_cb, callback);
+                n.event_listeners.0
+                    .entry(event_type)
+                    .or_insert_with(Vec::new)
+                    .push(Box::new(persistent_callback));
+                Ok(())
+            })?;
+            element_obj.set("addEventListener", add_event_listener)?;
+            
             return Ok(Some(element_obj));
         }
     }
@@ -562,6 +618,22 @@ fn find_node_by_id(
     }
     for child in &borrow.children {
         if let Some(found) = find_node_by_id(child, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Busca recursivamente un nodo por su dirección de puntero en el DOM.
+fn find_node_by_ptr(
+    node: &Rc<RefCell<html_parser::Node>>,
+    target_ptr: usize,
+) -> Option<Rc<RefCell<html_parser::Node>>> {
+    if Rc::as_ptr(node) as usize == target_ptr {
+        return Some(Rc::clone(node));
+    }
+    for child in &node.borrow().children {
+        if let Some(found) = find_node_by_ptr(child, target_ptr) {
             return Some(found);
         }
     }
@@ -795,5 +867,124 @@ mod tests {
         assert!(result.error.is_some());
         let err_msg = result.error.unwrap();
         assert!(err_msg.contains("Intentional Rust panic inside JS context"), "Error: {}", err_msg);
+    }
+
+    #[test]
+    fn test_element_add_event_listener() {
+        let root = html_parser::Node::new(NodeData::Document);
+        let mut attr_map = std::collections::HashMap::new();
+        attr_map.insert("id".to_string(), "btn".to_string());
+        let button = html_parser::Node::new(NodeData::Element {
+            name: "button".to_string(),
+            attributes: attr_map,
+        });
+        root.borrow_mut().children.push(button.clone());
+        
+        let dom_tree = html_parser::DOMTree {
+            root,
+            dirty: Rc::new(RefCell::new(false)),
+        };
+        
+        let engine = JsEngine::new(dom_tree.clone()).unwrap();
+        
+        let result = engine.evaluate(r#"
+            let el = document.getElementById("btn");
+            if (el) {
+                el.addEventListener("click", () => {
+                    console.log("Button clicked!");
+                });
+                "listener added"
+            } else {
+                "not found"
+            }
+        "#);
+        
+        assert_eq!(result.error, None);
+        assert_eq!(result.result, "listener added");
+        
+        // Verificar en Rust que el event listener se guardó en el nodo
+        let button_node = dom_tree.root.borrow().children[0].clone();
+        {
+            let btn_borrow = button_node.borrow();
+            let listeners = btn_borrow.event_listeners.0.get("click");
+            assert!(listeners.is_some());
+            let vec_listeners = listeners.unwrap();
+            assert_eq!(vec_listeners.len(), 1);
+        }
+
+        // Limpiar los listeners antes de que el engine se destruya para evitar fallos de GC en QuickJS
+        button_node.borrow_mut().event_listeners.0.clear();
+    }
+
+    #[test]
+    fn test_trigger_click_and_bubbling() {
+        let root = html_parser::Node::new(NodeData::Document);
+        
+        let body = html_parser::Node::new(NodeData::Element {
+            name: "body".to_string(),
+            attributes: {
+                let mut m = std::collections::HashMap::new();
+                m.insert("id".to_string(), "my-body".to_string());
+                m
+            },
+        });
+        
+        let button = html_parser::Node::new(NodeData::Element {
+            name: "button".to_string(),
+            attributes: {
+                let mut m = std::collections::HashMap::new();
+                m.insert("id".to_string(), "my-btn".to_string());
+                m
+            },
+        });
+        
+        // Vincular padres
+        body.borrow_mut().parent = Some(Rc::downgrade(&root));
+        button.borrow_mut().parent = Some(Rc::downgrade(&body));
+        
+        body.borrow_mut().children.push(button.clone());
+        root.borrow_mut().children.push(body.clone());
+        
+        let dom_tree = html_parser::DOMTree {
+            root,
+            dirty: Rc::new(RefCell::new(false)),
+        };
+        
+        let engine = JsEngine::new(dom_tree.clone()).unwrap();
+        
+        let result = engine.evaluate(r#"
+            let btn = document.getElementById("my-btn");
+            let body = document.getElementById("my-body");
+            
+            globalThis.clicks_received = [];
+            
+            if (btn && body) {
+                btn.addEventListener("click", (e) => {
+                    globalThis.clicks_received.push("button clicked: x=" + e.x + ", y=" + e.y);
+                });
+                body.addEventListener("click", (e) => {
+                    globalThis.clicks_received.push("body clicked: x=" + e.x + ", y=" + e.y);
+                });
+                "listeners registered"
+            } else {
+                "failed registration"
+            }
+        "#);
+        
+        assert_eq!(result.error, None);
+        assert_eq!(result.result, "listeners registered");
+        
+        // Disparamos el click en el botón en Rust
+        let button_ptr = Rc::as_ptr(&button) as usize;
+        engine.trigger_click(button_ptr, 42.0, 100.0).unwrap();
+        
+        // Comprobar que ambos callbacks se ejecutaron en orden (bubbling: button -> body)
+        let check_res = engine.evaluate("globalThis.clicks_received.join(' | ')");
+        assert_eq!(check_res.error, None);
+        assert_eq!(check_res.result, "button clicked: x=42, y=100 | body clicked: x=42, y=100");
+        
+        // Limpiamos los listeners para evitar GC crash
+        button.borrow_mut().event_listeners.0.clear();
+        body.borrow_mut().event_listeners.0.clear();
     }
 }

@@ -293,6 +293,16 @@ pub enum NodeData {
     },
 }
 
+pub struct EventListeners(pub std::collections::HashMap<String, Vec<Box<dyn std::any::Any>>>);
+
+impl std::fmt::Debug for EventListeners {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventListeners")
+            .field("count", &self.0.len())
+            .finish()
+    }
+}
+
 /// Nodo jerárquico del DOMTree.
 ///
 /// Implementa referencias seguras usando Rc/RefCell para los hijos y Weak/RefCell
@@ -302,6 +312,7 @@ pub struct Node {
     pub data: NodeData,
     pub parent: Option<Weak<RefCell<Node>>>,
     pub children: Vec<Rc<RefCell<Node>>>,
+    pub event_listeners: EventListeners,
 }
 
 impl Node {
@@ -311,6 +322,7 @@ impl Node {
             data,
             parent: None,
             children: Vec::new(),
+            event_listeners: EventListeners(std::collections::HashMap::new()),
         }))
     }
 }

@@ -329,6 +329,16 @@ impl FontAtlas {
     }
 }
 
+/// Uniforms para el pipeline de composición del Scroll.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct CompGlobals {
+    v_min: f32,
+    v_max: f32,
+    unused1: f32,
+    unused2: f32,
+}
+
 /// Estado interno del renderizador gráfico WGPU con soporte para Rectángulos, Textos y Scroll.
 struct State {
     surface: wgpu::Surface<'static>,
@@ -343,7 +353,9 @@ struct State {
 
     // Buffers compartidos
     vertex_buffer: wgpu::Buffer,
+    #[allow(dead_code)]
     globals_buffer: wgpu::Buffer,
+    #[allow(dead_code)]
     globals_bind_group: wgpu::BindGroup,
 
     // Buffers de instanciación
@@ -362,6 +374,17 @@ struct State {
     doc_height: f32,
     display_list: DisplayList,
     last_frame_time: std::time::Instant,
+
+    // Composición offscreen
+    offscreen_texture: Option<wgpu::Texture>,
+    offscreen_view: Option<wgpu::TextureView>,
+    offscreen_sampler: wgpu::Sampler,
+    comp_pipeline: wgpu::RenderPipeline,
+    comp_globals_buffer: wgpu::Buffer,
+    comp_bind_group_layout: wgpu::BindGroupLayout,
+    comp_bind_group: Option<wgpu::BindGroup>,
+    offscreen_globals_buffer: wgpu::Buffer,
+    offscreen_globals_bind_group: wgpu::BindGroup,
 }
 
 impl State {
@@ -696,6 +719,190 @@ impl State {
             cache: None,
         });
 
+        // 14. Shader de Composición para dibujar el offscreen render target con Scroll
+        let comp_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Composition Shader"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(
+                r#"
+                struct CompGlobals {
+                    v_min: f32,
+                    v_max: f32,
+                    unused1: f32,
+                    unused2: f32,
+                };
+
+                @group(0) @binding(0)
+                var<uniform> comp_globals: CompGlobals;
+                @group(0) @binding(1)
+                var t_diffuse: texture_2d<f32>;
+                @group(0) @binding(2)
+                var s_diffuse: sampler;
+
+                struct VertexOutput {
+                    @builtin(position) position: vec4<f32>,
+                    @location(0) uv: vec2<f32>,
+                };
+
+                @vertex
+                fn vs_main(@builtin(vertex_index) in_vertex_index: u32) -> VertexOutput {
+                    var pos = array<vec2<f32>, 6>(
+                        vec2<f32>(-1.0, -1.0),
+                        vec2<f32>(1.0, -1.0),
+                        vec2<f32>(-1.0, 1.0),
+                        vec2<f32>(-1.0, 1.0),
+                        vec2<f32>(1.0, -1.0),
+                        vec2<f32>(1.0, 1.0)
+                    );
+
+                    var uvs = array<vec2<f32>, 6>(
+                        vec2<f32>(0.0, 1.0),
+                        vec2<f32>(1.0, 1.0),
+                        vec2<f32>(0.0, 0.0),
+                        vec2<f32>(0.0, 0.0),
+                        vec2<f32>(1.0, 1.0),
+                        vec2<f32>(1.0, 0.0)
+                    );
+
+                    var out: VertexOutput;
+                    out.position = vec4<f32>(pos[in_vertex_index], 0.0, 1.0);
+                    
+                    let raw_uv = uvs[in_vertex_index];
+                    out.uv = vec2<f32>(raw_uv.x, comp_globals.v_min + raw_uv.y * (comp_globals.v_max - comp_globals.v_min));
+                    
+                    return out;
+                }
+
+                @fragment
+                fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+                    return textureSample(t_diffuse, s_diffuse, in.uv);
+                }
+                "#,
+            )),
+        });
+
+        // 15. Bind Group Layout para la composición
+        let comp_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Comp Bind Group Layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            multisampled: false,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+
+        // 16. Crear sampler para la offscreen texture
+        let offscreen_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        // 17. Crear buffer para los uniformes de composición
+        let comp_globals_val = CompGlobals {
+            v_min: 0.0,
+            v_max: 1.0,
+            unused1: 0.0,
+            unused2: 0.0,
+        };
+        let comp_globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Comp Globals Buffer"),
+            contents: bytemuck::cast_slice(&[comp_globals_val]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        // 18. Crear buffer para los uniformes de la offscreen target (sin scroll_y inicial)
+        let offscreen_view_proj = create_view_proj(size.width as f32, size.height as f32, 0.0);
+        let offscreen_globals_val = Globals {
+            view_proj: offscreen_view_proj,
+        };
+        let offscreen_globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Offscreen Globals Buffer"),
+            contents: bytemuck::cast_slice(&[offscreen_globals_val]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let offscreen_globals_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Offscreen Globals Bind Group"),
+            layout: &globals_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: offscreen_globals_buffer.as_entire_binding(),
+            }],
+        });
+
+        // 19. Pipeline de Composición
+        let comp_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Comp Pipeline Layout"),
+                bind_group_layouts: &[Some(&comp_bind_group_layout)],
+                immediate_size: 0,
+            });
+
+        let comp_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Comp Render Pipeline"),
+            layout: Some(&comp_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &comp_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &comp_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview_mask: None,
+            cache: None,
+        });
+
         let mut state = Self {
             surface,
             device,
@@ -716,21 +923,23 @@ impl State {
             target_scroll_y: 0.0,
             max_scroll_y: 0.0,
             doc_height: 0.0,
-            display_list: DisplayList { commands: vec![] },
+            display_list: DisplayList { layers: vec![] },
             last_frame_time: std::time::Instant::now(),
+            
+            // Composición offscreen
+            offscreen_texture: None,
+            offscreen_view: None,
+            offscreen_sampler,
+            comp_pipeline,
+            comp_globals_buffer,
+            comp_bind_group_layout,
+            comp_bind_group: None,
+            offscreen_globals_buffer,
+            offscreen_globals_bind_group,
         };
 
         state.update_display_list(display_list);
         state
-    }
-
-    /// Escribe la matriz de vista-proyección en los uniforms de la GPU.
-    fn update_globals_buffer(&mut self) {
-        let view_proj = create_view_proj(self.size.width as f32, self.size.height as f32, self.scroll_y);
-        let globals = Globals {
-            view_proj,
-        };
-        self.queue.write_buffer(&self.globals_buffer, 0, bytemuck::cast_slice(&[globals]));
     }
 
     /// Controla el desplazamiento vertical (Scroll) actualizando el target de scroll.
@@ -740,22 +949,76 @@ impl State {
         self.target_scroll_y = (self.target_scroll_y - scroll_amount).clamp(0.0, self.max_scroll_y);
     }
 
-    /// Regenera los buffers de instanciación aplicando clipping (sólo cargando los elementos
-    /// que intersecten la porción visible del viewport).
-    fn rebuild_visible_instances(&mut self) {
-        let viewport_min = self.scroll_y;
-        let viewport_max = self.scroll_y + self.size.height as f32;
+    fn ensure_offscreen_texture(&mut self, width: u32, height: u32) {
+        let needs_recreate = if let Some(ref tex) = self.offscreen_texture {
+            let size = tex.size();
+            size.width != width || size.height != height
+        } else {
+            true
+        };
 
-        // 1. Rectángulos (cajas) visibles
+        if needs_recreate {
+            let width = width.max(1);
+            let height = height.max(1);
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Offscreen Target Texture"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.config.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Composition Bind Group"),
+                layout: &self.comp_bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.comp_globals_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.offscreen_sampler),
+                    },
+                ],
+            });
+
+            self.offscreen_texture = Some(texture);
+            self.offscreen_view = Some(view);
+            self.comp_bind_group = Some(bind_group);
+        }
+    }
+
+    fn update_offscreen_globals_buffer(&mut self, width: f32, height: f32) {
+        let view_proj = create_view_proj(width, height, 0.0);
+        let globals = Globals {
+            view_proj,
+        };
+        self.queue.write_buffer(&self.offscreen_globals_buffer, 0, bytemuck::cast_slice(&[globals]));
+    }
+
+    fn rebuild_all_document_instances(&mut self) {
+        // 1. Rectángulos (cajas)
         let mut rect_instances = Vec::new();
-        for cmd in &self.display_list.commands {
-            if let DisplayCommand::DrawRect { x, y, width, height, color } = cmd {
-                // Clipping: el rectángulo debe cruzar el viewport
-                if *y + *height >= viewport_min && *y <= viewport_max {
+        for layer in &self.display_list.layers {
+            for cmd in &layer.commands {
+                if let DisplayCommand::DrawRect { x, y, width, height, color } = cmd {
                     rect_instances.push(RectInstance {
                         position: [*x, *y],
                         size: [*width, *height],
-                        color: parse_color(color),
+                        color: parse_color(&color),
                     });
                 }
             }
@@ -775,14 +1038,13 @@ impl State {
             self.instance_count = rect_instances.len() as u32;
         }
 
-        // 2. Glifos de texto visibles
+        // 2. Glifos de texto
         let mut text_instances = Vec::new();
         if let Some(ref mut atlas) = self.font_atlas {
-            for cmd in &self.display_list.commands {
-                if let DisplayCommand::DrawText { x, y, text, color } = cmd {
-                    // Clipping aproximado a nivel de línea de texto
-                    if *y + 20.0 >= viewport_min && *y - 20.0 <= viewport_max {
-                        let color_val = parse_color(color);
+            for layer in &self.display_list.layers {
+                for cmd in &layer.commands {
+                    if let DisplayCommand::DrawText { x, y, text, color } = cmd {
+                        let color_val = parse_color(&color);
                         let size_px = 20;
                         let mut pen_x = *x;
                         let pen_y = *y;
@@ -793,16 +1055,13 @@ impl State {
                                 let y_pos = pen_y - glyph.bearing_y;
                                 
                                 if glyph.width > 0.0 && glyph.height > 0.0 {
-                                    // Clipping preciso a nivel de glifo individual
-                                    if y_pos + glyph.height >= viewport_min && y_pos <= viewport_max {
-                                        text_instances.push(TextInstance {
-                                            position: [x_pos, y_pos],
-                                            size: [glyph.width, glyph.height],
-                                            uv_min: glyph.uv_min,
-                                            uv_max: glyph.uv_max,
-                                            color: color_val,
-                                        });
-                                    }
+                                    text_instances.push(TextInstance {
+                                        position: [x_pos, y_pos],
+                                        size: [glyph.width, glyph.height],
+                                        uv_min: glyph.uv_min,
+                                        uv_max: glyph.uv_max,
+                                        color: color_val,
+                                    });
                                 }
                                 pen_x += glyph.advance;
                             }
@@ -827,20 +1086,92 @@ impl State {
         }
     }
 
+    fn rasterize_to_offscreen(&mut self) {
+        let Some(ref view) = self.offscreen_view else { return; };
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Offscreen Render Encoder"),
+        });
+
+        {
+            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Offscreen Render Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.94,
+                            g: 0.95,
+                            b: 0.96,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            // Pase 1: Dibujado de cajas (Rects)
+            render_pass.set_pipeline(&self.rect_pipeline);
+            render_pass.set_bind_group(0, &self.offscreen_globals_bind_group, &[]);
+            render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+            
+            if let Some(ref inst_buf) = self.instance_buffer {
+                render_pass.set_vertex_buffer(1, inst_buf.slice(..));
+                render_pass.draw(0..6, 0..self.instance_count);
+            }
+
+            // Pase 2: Dibujado de texto (Glyphs)
+            if let Some(ref text_inst_buf) = self.text_instance_buffer {
+                if let Some(ref atlas) = self.font_atlas {
+                    render_pass.set_pipeline(&self.text_pipeline);
+                    render_pass.set_bind_group(0, &self.offscreen_globals_bind_group, &[]);
+                    render_pass.set_bind_group(1, &atlas.bind_group, &[]);
+                    render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                    render_pass.set_vertex_buffer(1, text_inst_buf.slice(..));
+                    
+                    render_pass.draw(0..6, 0..self.text_instance_count);
+                }
+            }
+        }
+
+        self.queue.submit(std::iter::once(encoder.finish()));
+    }
+
+    fn update_composition_globals(&mut self) {
+        let tex_height = (self.doc_height as u32).max(self.size.height) as f32;
+        let tex_height = if tex_height > 0.0 { tex_height } else { 1.0 };
+        let v_min = self.scroll_y / tex_height;
+        let v_max = (self.scroll_y + self.size.height as f32) / tex_height;
+        let comp_globals = CompGlobals {
+            v_min,
+            v_max,
+            unused1: 0.0,
+            unused2: 0.0,
+        };
+        self.queue.write_buffer(&self.comp_globals_buffer, 0, bytemuck::cast_slice(&[comp_globals]));
+    }
+
     /// Parsea la lista de comandos y almacena la DisplayList, recalculando el alto del documento
-    /// y regenerando los buffers de instanciación correspondientes con clipping.
+    /// y regenerando la textura offscreen y las instancias.
     fn update_display_list(&mut self, display_list: &DisplayList) {
         self.display_list = display_list.clone();
 
         // 1. Calcular el alto del documento
         let mut doc_height = 0.0f32;
-        for cmd in &self.display_list.commands {
-            match cmd {
-                DisplayCommand::DrawRect { y, height, .. } => {
-                    doc_height = doc_height.max(*y + *height);
-                }
-                DisplayCommand::DrawText { y, .. } => {
-                    doc_height = doc_height.max(*y + 20.0);
+        for layer in &self.display_list.layers {
+            for cmd in &layer.commands {
+                match cmd {
+                    DisplayCommand::DrawRect { y, height, .. } => {
+                        doc_height = doc_height.max(*y + *height);
+                    }
+                    DisplayCommand::DrawText { y, .. } => {
+                        doc_height = doc_height.max(*y + 20.0);
+                    }
                 }
             }
         }
@@ -851,11 +1182,24 @@ impl State {
         self.scroll_y = self.scroll_y.min(self.max_scroll_y);
         self.target_scroll_y = self.target_scroll_y.min(self.max_scroll_y);
 
-        // Regenerar los buffers de instanciación con clipping basado en el scroll actual y viewport
-        self.rebuild_visible_instances();
+        // Recrear/asegurar textura offscreen para el tamaño del documento
+        let tex_height = (self.doc_height as u32).max(self.size.height);
+        self.ensure_offscreen_texture(self.size.width, tex_height);
+
+        // Actualizar la matriz offscreen
+        self.update_offscreen_globals_buffer(self.size.width as f32, tex_height as f32);
+
+        // Generar instancias para todo el documento
+        self.rebuild_all_document_instances();
+
+        // Rasterizar la escena en el offscreen target
+        self.rasterize_to_offscreen();
+
+        // Actualizar uniforms de scroll/composición
+        self.update_composition_globals();
     }
 
-    /// Reconfigura el viewport, recalculando los límites de scroll.
+    /// Reconfigura el viewport, recalculando los límites de scroll y recreando la textura offscreen.
     fn resize(&mut self, new_size: winit::dpi::PhysicalSize<u32>) {
         if new_size.width > 0 && new_size.height > 0 {
             self.size = new_size;
@@ -868,12 +1212,23 @@ impl State {
             self.scroll_y = self.scroll_y.min(self.max_scroll_y);
             self.target_scroll_y = self.target_scroll_y.min(self.max_scroll_y);
 
-            self.update_globals_buffer();
-            self.rebuild_visible_instances();
+            // Recrear/asegurar textura offscreen para el nuevo tamaño
+            let tex_height = (self.doc_height as u32).max(self.size.height);
+            self.ensure_offscreen_texture(self.size.width, tex_height);
+
+            // Actualizar la matriz de proyección offscreen
+            self.update_offscreen_globals_buffer(self.size.width as f32, tex_height as f32);
+
+            // Generar instancias y rasterizar
+            self.rebuild_all_document_instances();
+            self.rasterize_to_offscreen();
+
+            // Actualizar uniforms de scroll/composición
+            self.update_composition_globals();
         }
     }
 
-    /// Dibuja el marco aplicando el desplazamiento y el clipping en la GPU.
+    /// Dibuja la escena compuesta en la pantalla usando la textura offscreen y el scroll vertical.
     fn render(&mut self) -> Result<(), &'static str> {
         let current_texture = self.surface.get_current_texture();
         let output = match current_texture {
@@ -928,27 +1283,10 @@ impl State {
                 multiview_mask: None,
             });
 
-            // Pase 1: Dibujado de cajas (Rects)
-            render_pass.set_pipeline(&self.rect_pipeline);
-            render_pass.set_bind_group(0, &self.globals_bind_group, &[]);
-            render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-            
-            if let Some(ref inst_buf) = self.instance_buffer {
-                render_pass.set_vertex_buffer(1, inst_buf.slice(..));
-                render_pass.draw(0..6, 0..self.instance_count);
-            }
-
-            // Pase 2: Dibujado de texto (Glyphs)
-            if let Some(ref text_inst_buf) = self.text_instance_buffer {
-                if let Some(ref atlas) = self.font_atlas {
-                    render_pass.set_pipeline(&self.text_pipeline);
-                    render_pass.set_bind_group(0, &self.globals_bind_group, &[]);
-                    render_pass.set_bind_group(1, &atlas.bind_group, &[]);
-                    render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-                    render_pass.set_vertex_buffer(1, text_inst_buf.slice(..));
-                    
-                    render_pass.draw(0..6, 0..self.text_instance_count);
-                }
+            if let Some(ref comp_bind_group) = self.comp_bind_group {
+                render_pass.set_pipeline(&self.comp_pipeline);
+                render_pass.set_bind_group(0, comp_bind_group, &[]);
+                render_pass.draw(0..6, 0..1);
             }
         }
 
@@ -1047,7 +1385,7 @@ impl ApplicationHandler for App {
             
             let window = Arc::new(event_loop.create_window(window_attributes).unwrap());
             
-            let display_list = self.display_list.take().unwrap_or_else(|| DisplayList { commands: vec![] });
+            let display_list = self.display_list.take().unwrap_or_else(|| DisplayList { layers: vec![] });
             let state = pollster::block_on(State::new(Arc::clone(&window), &display_list));
 
             self.window = Some(window);
@@ -1142,16 +1480,16 @@ impl ApplicationHandler for App {
                             state.scroll_y = target;
                         }
 
-                        // Actualizar la matriz de vista en los uniforms de GPU
-                        state.update_globals_buffer();
-
-                        // Recalcular los límites de la pantalla (clipping) para no dibujar elementos fuera del viewport
-                        state.rebuild_visible_instances();
+                        // Actualizar uniforms de scroll/composición
+                        state.update_composition_globals();
 
                         // Solicitar una nueva renderización para continuar la animación
                         window.request_redraw();
                     } else {
-                        state.scroll_y = target;
+                        if state.scroll_y != target {
+                            state.scroll_y = target;
+                            state.update_composition_globals();
+                        }
                         state.last_frame_time = std::time::Instant::now();
                     }
 
@@ -1253,7 +1591,7 @@ impl ApplicationHandler<()> for AppAsync {
             
             let window = Arc::new(event_loop.create_window(window_attributes).unwrap());
             
-            let display_list = self.display_list.clone().unwrap_or_else(|| DisplayList { commands: vec![] });
+            let display_list = self.display_list.clone().unwrap_or_else(|| DisplayList { layers: vec![] });
             let state = pollster::block_on(State::new(Arc::clone(&window), &display_list));
 
             self.window = Some(window);
@@ -1266,7 +1604,8 @@ impl ApplicationHandler<()> for AppAsync {
         while let Ok(msg) = self.to_main_rx.try_recv() {
             match msg {
                 MainThreadMsg::DisplayListUpdated(new_dl) => {
-                    println!("[Compositor] Recibida actualización asíncrona de DisplayList ({} comandos).", new_dl.commands.len());
+                    let cmd_count: usize = new_dl.layers.iter().map(|l| l.commands.len()).sum();
+                    println!("[Compositor] Recibida actualización asíncrona de DisplayList ({} comandos en {} capas).", cmd_count, new_dl.layers.len());
                     if let Some(state) = &mut self.state {
                         state.update_display_list(&new_dl);
                     } else {
@@ -1367,11 +1706,13 @@ impl ApplicationHandler<()> for AppAsync {
                             state.scroll_y = target;
                         }
 
-                        state.update_globals_buffer();
-                        state.rebuild_visible_instances();
+                        state.update_composition_globals();
                         window.request_redraw();
                     } else {
-                        state.scroll_y = target;
+                        if state.scroll_y != target {
+                            state.scroll_y = target;
+                            state.update_composition_globals();
+                        }
                         state.last_frame_time = std::time::Instant::now();
                     }
 
@@ -1493,7 +1834,7 @@ pub fn run_browser_async_with_channels(
         // 5) Cálculo de Layout inicial
         println!("[Logic Thread] Ejecutando cálculo de Layout inicial...");
         let style_tree = browser_core::StyleTree::build(dom_tree.root.clone(), &rules);
-        let layout_tree = browser_core::LayoutTree::build(style_tree.root, 800.0, 600.0);
+        let mut layout_tree = browser_core::LayoutTree::build(style_tree.root, 800.0, 600.0);
 
         // 6) Generación de DisplayList inicial
         println!("[Logic Thread] Generando DisplayList inicial...");
@@ -1507,14 +1848,14 @@ pub fn run_browser_async_with_channels(
         while let Ok(msg) = to_js_rx.recv() {
             match msg {
                 LogicThreadMsg::MouseClick { x, y } => {
-                    println!("[Logic Thread] Click en ({}, {}) recibido. Ejecutando handler 'onclick' en JS...", x, y);
-                    let script = format!(
-                        "if (typeof onclick === 'function') {{ onclick({}, {}); }} else {{ console.log('[JS] Click recibido en ({{}}, {{}}) pero no hay handler onclick global'); }}",
-                        x, y
-                    );
-                    let result = js_engine.evaluate(&script);
-                    if let Some(err) = result.error {
-                        eprintln!("[JS ERROR] Falló la ejecución de onclick: {}", err);
+                    println!("[Logic Thread] Click en ({}, {}) recibido. Ejecutando hit-testing y disparando evento...", x, y);
+                    if let Some(hit_node) = browser_core::hit_test(&layout_tree, x as f64, y as f64) {
+                        let node_ptr = std::rc::Rc::as_ptr(&hit_node) as usize;
+                        if let Err(e) = js_engine.trigger_click(node_ptr, x, y) {
+                            eprintln!("[Logic Thread ERROR] Falló al disparar click en JS: {}", e);
+                        }
+                    } else {
+                        println!("[Logic Thread] El clic en ({}, {}) no interceptó ningún elemento.", x, y);
                     }
                 }
                 LogicThreadMsg::FetchCompleted { id, success, data } => {
@@ -1546,7 +1887,7 @@ pub fn run_browser_async_with_channels(
             if js_engine.is_dirty() {
                 println!("[Logic Thread] DOMTree modificado. Recalculando layout de forma asíncrona...");
                 let style_tree = browser_core::StyleTree::build(dom_tree.root.clone(), &rules);
-                let layout_tree = browser_core::LayoutTree::build(style_tree.root, 800.0, 600.0);
+                layout_tree = browser_core::LayoutTree::build(style_tree.root, 800.0, 600.0);
                 let new_display_list = browser_core::DisplayList::build(&layout_tree.root);
 
                 to_main_tx_clone.send(MainThreadMsg::DisplayListUpdated(new_display_list)).unwrap();
